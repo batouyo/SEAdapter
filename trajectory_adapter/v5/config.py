@@ -19,10 +19,10 @@ class TrajectoryAdapterV5Config:
     hidden_size: int = 3072
     pooled_projection_dim: int = 768
     adapter_dim: int = 256
-    num_scalar_frequencies: int = 2
     monotonic_knot_count: int = 8
     strength_dual_block_indices: tuple[int, ...] = (4, 9, 14, 18)
     modulation_limit: float = 1.0
+    conditioning_scheme: str = "fixed_direction_monotonic_suppression_v1"
     base_model_path: str = "/data15/hyp/weight/FLUX.1-Kontext-dev"
     diffusers_revision: str = "cff933cc6d1529e79886598faccf42fce916150d"
 
@@ -40,8 +40,8 @@ class TrajectoryAdapterV5Config:
             raise ValueError("V5 checkpoints require architecture_version=5.")
         if self.hidden_size <= 0 or self.pooled_projection_dim <= 0 or self.adapter_dim <= 0:
             raise ValueError("V5 dimensions must be positive.")
-        if self.num_scalar_frequencies < 0:
-            raise ValueError("num_scalar_frequencies cannot be negative.")
+        if self.conditioning_scheme != "fixed_direction_monotonic_suppression_v1":
+            raise ValueError("V5 requires fixed_direction_monotonic_suppression_v1 conditioning.")
         if self.monotonic_knot_count < 2:
             raise ValueError("monotonic_knot_count must be at least two.")
         if not self.strength_dual_block_indices:
@@ -63,6 +63,10 @@ class TrajectoryAdapterV5Config:
     @classmethod
     def from_dict(cls, values: dict) -> "TrajectoryAdapterV5Config":
         values = dict(values)
+        if values.get("conditioning_scheme") != "fixed_direction_monotonic_suppression_v1":
+            raise ValueError(
+                "This checkpoint predates fixed-direction V5 conditioning and is intentionally incompatible."
+            )
         if values.get("architecture_version") != 5:
             raise ValueError("Only V5 checkpoints can be loaded as V5.")
         for name in ("strengths", "strength_dual_block_indices"):

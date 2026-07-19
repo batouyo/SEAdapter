@@ -36,7 +36,6 @@ class FluxKontextStrengthSuppressionAdapterV5(torch.nn.Module):
                 hidden_size=hidden_size,
                 pooled_projection_dim=pooled_dim,
                 temb_dim=hidden_size,
-                num_scalar_frequencies=self.config.num_scalar_frequencies,
                 knot_count=self.config.monotonic_knot_count,
                 limit=self.config.modulation_limit,
             )

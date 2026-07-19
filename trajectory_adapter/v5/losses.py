@@ -20,17 +20,18 @@ class StructureFeatureExtractorV5(Protocol):
 
 
 class IdentityLatentFeature:
-    """Default progress feature: the predicted clean packed latent itself."""
+    """Debugging-only latent proxy; it is not a semantic edit-strength metric."""
 
     def __call__(self, values: torch.Tensor) -> torch.Tensor:
         return values.float()
 
 
 class LowFrequencyLatentStructure:
-    """Default structure feature: token-level latent layout after a small blur.
+    """Non-trainable low-frequency latent structure proxy.
 
-    It has no trainable parameters.  If the packed grid geometry is unavailable
-    it falls back to token features, so non-square inputs remain supported.
+    This is a structural surrogate, not a semantic representation. A later
+    frozen DINO/VLM/task-specific extractor can replace it through the existing
+    StructureFeatureExtractorV5 interface.
     """
 
     def __call__(self, values: torch.Tensor, grid_shape: tuple[int, int] | None = None) -> torch.Tensor:
@@ -55,13 +56,20 @@ class TrajectoryV5LossOutput:
     uniform_loss: torch.Tensor
     structure_loss: torch.Tensor
     progress: torch.Tensor
+    progress_valid_mask: torch.Tensor
     velocities: torch.Tensor
     monotonic_violations: torch.Tensor
+    structure_source_drift: torch.Tensor
     predicted_x0: torch.Tensor
 
 
 class TrajectoryLossV5:
-    """Losses for a trajectory of independent, batch-vectorized predictions."""
+    """Losses for independent V5 branches with fixed progress references.
+
+    The default latent progress is only a debugging proxy. It deliberately uses
+    explicit, detached source/native references rather than predicted endpoint
+    frames, so every checkpoint is evaluated in the same coordinate system.
+    """
 
     def __init__(
         self,
@@ -70,6 +78,7 @@ class TrajectoryLossV5:
         uniform_weight: float = 0.10,
         structure_weight: float = 0.05,
         monotonic_margin: float = 0.01,
+        progress_direction_epsilon: float = 1e-8,
         feature_extractor: TrajectoryFeatureExtractorV5 | None = None,
         structure_extractor: StructureFeatureExtractorV5 | None = None,
     ) -> None:
@@ -78,32 +87,64 @@ class TrajectoryLossV5:
         self.uniform_weight = float(uniform_weight)
         self.structure_weight = float(structure_weight)
         self.monotonic_margin = float(monotonic_margin)
+        self.progress_direction_epsilon = float(progress_direction_epsilon)
         self.feature_extractor = feature_extractor or IdentityLatentFeature()
         self.structure_extractor = structure_extractor or LowFrequencyLatentStructure()
 
     @staticmethod
-    def edit_progress(features: torch.Tensor) -> torch.Tensor:
-        """Project each frame onto its own weak-to-native-full edit direction."""
-
-        if features.ndim != 4 or features.shape[1] < 2:
-            raise ValueError("Progress requires feature tensors shaped [B, K>=2, N, C].")
-        weak = features[:, :1]
-        full_delta = features[:, -1:] - weak
-        delta = features - weak
-        numerator = (delta * full_delta).flatten(start_dim=2).sum(dim=-1)
-        denominator = full_delta.square().flatten(start_dim=2).sum(dim=-1).clamp_min(1e-8)
-        return numerator / denominator
+    def _masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return (values * mask.to(dtype=values.dtype)).sum() / mask.sum().clamp_min(1).to(dtype=values.dtype)
 
     @staticmethod
-    def _validate(prediction: torch.Tensor, target_velocity: torch.Tensor, noisy: torch.Tensor, target_tokens: torch.Tensor, source_tokens: torch.Tensor, strengths: torch.Tensor) -> None:
+    def edit_progress(
+        features: torch.Tensor,
+        weak_reference: torch.Tensor,
+        full_reference: torch.Tensor,
+        epsilon: float = 1e-8,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project frames onto one explicit source-to-native-full direction."""
+
+        if features.ndim != 4:
+            raise ValueError("features must have shape [B, K, ...].")
+        if weak_reference.shape != features.shape[:1] + features.shape[2:]:
+            raise ValueError("progress_weak_reference must have shape [B, ...] matching feature frames.")
+        if full_reference.shape != weak_reference.shape:
+            raise ValueError("progress_full_reference must match progress_weak_reference.")
+        weak = weak_reference.float().unsqueeze(1)
+        full_delta = full_reference.float().unsqueeze(1) - weak
+        delta = features.float() - weak
+        numerator = (delta * full_delta).flatten(start_dim=2).sum(dim=-1)
+        denominator = full_delta.square().flatten(start_dim=2).sum(dim=-1)
+        valid = denominator[:, 0] > float(epsilon)
+        progress = numerator / denominator.clamp_min(float(epsilon))
+        return torch.where(valid[:, None], progress, torch.zeros_like(progress)), valid
+
+    @staticmethod
+    def _validate(
+        prediction: torch.Tensor,
+        target_velocity: torch.Tensor,
+        noisy: torch.Tensor,
+        target_tokens: torch.Tensor,
+        source_tokens: torch.Tensor,
+        strengths: torch.Tensor,
+        progress_weak_reference: torch.Tensor,
+        progress_full_reference: torch.Tensor,
+    ) -> None:
         if prediction.shape != target_velocity.shape or prediction.shape != noisy.shape or prediction.shape != target_tokens.shape:
             raise ValueError("prediction, target_velocity, noisy, and target_tokens must share [B, K, N, C].")
         if prediction.ndim != 4 or strengths.shape != prediction.shape[:2]:
             raise ValueError("V5 loss requires strengths [B, K] and trajectory tensors [B, K, N, C].")
-        if source_tokens.shape != (prediction.shape[0], *prediction.shape[2:]):
+        if strengths.shape[1] < 2:
+            raise ValueError("Trajectory losses require at least two strength values.")
+        if not torch.isfinite(strengths).all() or not torch.all((strengths >= 0) & (strengths <= 1)):
+            raise ValueError("Strengths must be finite values in [0, 1].")
+        if not torch.all(strengths[:, 1:] > strengths[:, :-1]):
+            raise ValueError("Trajectory losses require strictly increasing, non-repeated strengths.")
+        expected_frame = (prediction.shape[0], *prediction.shape[2:])
+        if source_tokens.shape != expected_frame:
             raise ValueError("source_tokens must have shape [B, N, C].")
-        if not torch.all(strengths[:, 1:] >= strengths[:, :-1]):
-            raise ValueError("Trajectory losses require strengths in non-decreasing order.")
+        if progress_weak_reference.shape != expected_frame or progress_full_reference.shape != expected_frame:
+            raise ValueError("Progress references must each have shape [B, N, C].")
 
     def __call__(
         self,
@@ -114,9 +155,14 @@ class TrajectoryLossV5:
         target_tokens: torch.Tensor,
         source_tokens: torch.Tensor,
         strengths: torch.Tensor,
+        progress_weak_reference: torch.Tensor,
+        progress_full_reference: torch.Tensor,
         grid_shape: tuple[int, int] | None = None,
     ) -> TrajectoryV5LossOutput:
-        self._validate(prediction, target_velocity, noisy, target_tokens, source_tokens, strengths)
+        self._validate(
+            prediction, target_velocity, noisy, target_tokens, source_tokens, strengths,
+            progress_weak_reference, progress_full_reference,
+        )
         batch, count = strengths.shape
         if sigma.shape not in {(batch,), (batch, count)}:
             raise ValueError("sigma must have shape [B] or [B, K].")
@@ -125,40 +171,42 @@ class TrajectoryLossV5:
             sigma = sigma.expand(-1, count)
         predicted_x0 = noisy.float() - sigma[:, :, None, None].float() * prediction.float()
 
+        # s=1 is a hard native branch and has no trainable adapter path. Keep it
+        # out of optimization averages while retaining it as a fixed reference.
         trainable = strengths < (1.0 - 1e-7)
         flow_per_strength = (prediction.float() - target_velocity.float()).square().flatten(start_dim=2).mean(dim=-1)
-        flow_loss = (flow_per_strength * trainable).sum() / trainable.sum().clamp_min(1)
+        flow_loss = self._masked_mean(flow_per_strength, trainable)
 
         predicted_features = self.feature_extractor(predicted_x0)
-        progress = self.edit_progress(predicted_features)
-        progress_loss = ((progress - strengths.float()).square() * trainable).sum() / trainable.sum().clamp_min(1)
+        weak_features = self.feature_extractor(progress_weak_reference.float()).detach()
+        full_features = self.feature_extractor(progress_full_reference.float()).detach()
+        progress, progress_valid_mask = self.edit_progress(
+            predicted_features, weak_features, full_features, self.progress_direction_epsilon
+        )
+        progress_mask = trainable & progress_valid_mask[:, None]
+        progress_loss = self._masked_mean((progress - strengths.float()).square(), progress_mask)
 
-        if count < 2:
-            monotonic_loss = progress.new_zeros(())
-            uniform_loss = progress.new_zeros(())
-            velocities = progress.new_zeros((batch, 0))
-            violations = torch.zeros((batch, 0), device=progress.device, dtype=torch.bool)
+        delta_strength = strengths[:, 1:] - strengths[:, :-1]
+        delta_progress = progress[:, 1:] - progress[:, :-1]
+        required_progress = self.monotonic_margin * delta_strength
+        pair_valid = progress_valid_mask[:, None].expand(-1, count - 1)
+        monotonic_loss = self._masked_mean(functional.relu(required_progress - delta_progress), pair_valid)
+        velocities = delta_progress / delta_strength
+        if bool(progress_valid_mask.any()):
+            valid_velocities = velocities[progress_valid_mask]
+            uniform_loss = (valid_velocities - valid_velocities.mean(dim=1, keepdim=True)).square().mean()
         else:
-            delta_strength = (strengths[:, 1:] - strengths[:, :-1]).float().clamp_min(1e-6)
-            delta_progress = progress[:, 1:] - progress[:, :-1]
-            required_progress = self.monotonic_margin * delta_strength
-            ranking = functional.relu(required_progress - delta_progress)
-            pair_trainable = trainable[:, 1:] | trainable[:, :-1]
-            monotonic_loss = (ranking * pair_trainable).sum() / pair_trainable.sum().clamp_min(1)
-            velocities = delta_progress / delta_strength
-            uniform_loss = (velocities - velocities.mean(dim=1, keepdim=True)).square().mean()
-            violations = delta_progress < 0
+            uniform_loss = progress.new_zeros(())
+        violations = (delta_progress < 0) & pair_valid
 
-        source_features = self.structure_extractor(
+        source_structure = self.structure_extractor(
             source_tokens.float().unsqueeze(1).expand(-1, count, -1, -1), grid_shape
         )
         predicted_structure = self.structure_extractor(predicted_x0, grid_shape)
         target_structure = self.structure_extractor(target_tokens.float(), grid_shape).detach()
-        predicted_drift = (predicted_structure - source_features).square().flatten(start_dim=2).mean(dim=-1)
-        allowed_drift = (target_structure - source_features).square().flatten(start_dim=2).mean(dim=-1)
-        # Every token contributes.  The model may make the documented edit, but
-        # it is penalized for structural drift beyond the labelled trajectory.
-        structure_loss = (functional.relu(predicted_drift - allowed_drift) * trainable).sum() / trainable.sum().clamp_min(1)
+        structure_target_error = (predicted_structure - target_structure).square().flatten(start_dim=2).mean(dim=-1)
+        structure_loss = self._masked_mean(structure_target_error, trainable)
+        structure_source_drift = (predicted_structure - source_structure).square().flatten(start_dim=2).mean(dim=-1)
 
         total = (
             flow_loss
@@ -175,7 +223,9 @@ class TrajectoryLossV5:
             uniform_loss=uniform_loss.detach(),
             structure_loss=structure_loss.detach(),
             progress=progress.detach(),
+            progress_valid_mask=progress_valid_mask.detach(),
             velocities=velocities.detach(),
             monotonic_violations=violations.detach(),
+            structure_source_drift=structure_source_drift.detach(),
             predicted_x0=predicted_x0.detach(),
         )
