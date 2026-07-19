@@ -16,26 +16,32 @@ def prepare_strengths_v5(
     batch_size: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Normalize arbitrary ordered strength groups to ``[B, K]`` without sorting."""
+    """Normalize V5 strength input without sorting or changing requested order.
+
+    A scalar means one shared strength for every sample. ``[K]`` means one
+    shared ordered output grid for every sample. ``[B,K]`` supplies a grid per
+    sample. A per-sample single strength must be written explicitly as ``[B,1]``;
+    ``[B]`` is always interpreted as the shared ``[K]`` form.
+    """
 
     values = torch.as_tensor(strengths, device=device, dtype=torch.float32)
     if values.ndim == 0:
-        values = values.reshape(1)
-    if values.ndim == 1:
+        values = values.reshape(1, 1).expand(batch_size, 1).contiguous()
+    elif values.ndim == 1:
         values = values.unsqueeze(0).expand(batch_size, -1).contiguous()
     elif values.ndim != 2 or values.shape[0] != batch_size:
-        raise ValueError("strengths must be [K] or [B, K] matching the image batch.")
+        raise ValueError("strengths must be a scalar, shared [K], or per-sample [B, K].")
     if values.shape[1] < 1 or not torch.isfinite(values).all() or not torch.all((values >= 0) & (values <= 1)):
         raise ValueError("strengths must be a non-empty set of finite values in [0, 1].")
     return values
 
 
 class TrajectoryExpandInputsStepV5(ModularPipelineBlocks):
-    """Vectorizes independent V5 calls over a trajectory dimension.
+    """Vectorizes branch-local V5 calls over the requested strength dimension.
 
-    The repeated initial latent is the *only* shared generation state.  Each
-    flattened branch is a normal Flux batch item and no model module receives
-    features from another strength.
+    The repeated initial latent is the only shared generation state. No module
+    reads another branch's features, and output order remains exactly the input
+    order so callers may request arbitrary strength grids.
     """
 
     model_name = "flux-kontext"

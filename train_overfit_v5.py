@@ -108,6 +108,39 @@ def predict(
 
 
 @torch.no_grad()
+def native_progress_full_reference(
+    adapter: FluxKontextStrengthSuppressionAdapterV5,
+    pipeline,
+    packed_full_noisy: torch.Tensor,
+    packed_source: torch.Tensor,
+    prompt_once: torch.Tensor,
+    pooled_once: torch.Tensor,
+    guidance_once: torch.Tensor,
+    text_ids: torch.Tensor,
+    image_ids: torch.Tensor,
+    sigma: torch.Tensor,
+    timesteps: torch.Tensor,
+) -> torch.Tensor:
+    """Compute the detached native s=1 x0 reference for the current noise level."""
+
+    adapter.detach()
+    try:
+        native_velocity = pipeline.transformer(
+            hidden_states=torch.cat([packed_full_noisy, packed_source], dim=1),
+            timestep=timesteps.to(torch.float32) / 1000,
+            guidance=guidance_once,
+            pooled_projections=pooled_once,
+            encoder_hidden_states=prompt_once,
+            txt_ids=text_ids,
+            img_ids=image_ids,
+            return_dict=False,
+        )[0][:, : packed_full_noisy.shape[1]]
+    finally:
+        adapter.attach()
+    return (packed_full_noisy.float() - sigma[:, None, None].float() * native_velocity.float()).detach()
+
+
+@torch.no_grad()
 def assert_s1_parity(
     adapter: FluxKontextStrengthSuppressionAdapterV5,
     pipeline,
@@ -218,6 +251,9 @@ def main() -> None:
         )
     latent_height, latent_width = source_latents.shape[-2:]
     packed_source = pack(pipeline, source_latents)
+    guidance_once = torch.full(
+        (batch_size,), args.guidance_scale, device=accelerator.device, dtype=torch.float32
+    )
     image_seq_len = packed_source.shape[1]
     scheduler_sigmas, scheduler_timesteps = configure_flux_schedule(
         pipeline.scheduler, args.num_inference_steps, accelerator.device, image_seq_len
@@ -239,7 +275,7 @@ def main() -> None:
         packed_source_repeated = repeat_over_trajectory(packed_source, count)
         prompt_embeds = repeat_over_trajectory(prompt_once, count)
         pooled_prompt_embeds = repeat_over_trajectory(pooled_once, count)
-        guidance = repeat_over_trajectory(torch.full((batch_size,), args.guidance_scale, device=accelerator.device, dtype=torch.float32), count)
+        guidance = repeat_over_trajectory(guidance_once, count)
         target_ids = FluxKontextPipeline._prepare_latent_image_ids(batch_size * count, latent_height // 2, latent_width // 2, accelerator.device, prompt_embeds.dtype)
         source_ids = target_ids.clone()
         source_ids[:, 0] = 1
@@ -253,6 +289,17 @@ def main() -> None:
         noisy = (1.0 - sigma[:, None, None, None, None]) * target_latents + sigma[:, None, None, None, None] * noise
         packed_noisy = pack(pipeline, noisy.flatten(0, 1)).reshape_as(packed_targets)
         packed_velocity = pack(pipeline, target_velocity.flatten(0, 1)).reshape_as(packed_targets)
+        # The progress coordinate system is external to the candidate branch:
+        # source packed latents define q=0 and this frozen native s=1 x0 defines q=1.
+        full_noisy = (
+            (1.0 - sigma[:, None, None, None]) * all_target_latents[:, -1]
+            + sigma[:, None, None, None] * noise[:, 0]
+        )
+        packed_full_noisy = pack(pipeline, full_noisy)
+        progress_full_reference = native_progress_full_reference(
+            raw_adapter, pipeline, packed_full_noisy, packed_source, prompt_once, pooled_once,
+            guidance_once, text_ids, image_ids, sigma, timesteps,
+        )
 
         optimizer.zero_grad(set_to_none=True)
         with accelerator.autocast():
@@ -262,6 +309,7 @@ def main() -> None:
             )
             losses = loss_fn(
                 prediction, packed_velocity, packed_noisy, sigma, packed_targets, packed_source, strengths,
+                packed_source, progress_full_reference,
                 grid_shape=(latent_height // 2, latent_width // 2),
             )
         if step == 1:
@@ -304,8 +352,10 @@ def main() -> None:
                 "monotonic_loss": losses.monotonic_loss.item(),
                 "uniform_loss": losses.uniform_loss.item(),
                 "structure_loss": losses.structure_loss.item(),
-                "progress": losses.progress[0].cpu().tolist(),
-                "velocities": losses.velocities[0].cpu().tolist(),
+                "progress_proxy": losses.progress[0].cpu().tolist(),
+                "progress_reference_valid": bool(losses.progress_valid_mask[0].item()),
+                "velocities_proxy": losses.velocities[0].cpu().tolist(),
+                "structure_source_drift": losses.structure_source_drift[0].cpu().tolist(),
                 "monotonic_violations": int(losses.monotonic_violations.sum().item()),
                 "adapter_residual": raw_adapter.residual_statistics(),
                 "s1_native_max_abs": parity,
